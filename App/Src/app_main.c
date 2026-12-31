@@ -24,8 +24,6 @@
 #define BLINK_HALF_MS    250U          /*   2 Hz */
 #define DEBOUNCE_MS       20U
 
-#define safety_flag (1U<<0)
-
 #define ARM_MAX_RATE_DPS  60.0f
 #define ARM_SAFE_ANGLE     0.0f
 
@@ -36,7 +34,9 @@ static const float k_waypoints_deg[] = { 0.0f, 45.0f, 80.0f, -80.0f };
 /* Shared hardware handles */
 static TIM_HandleTypeDef s_htim2 = { .Instance = TIM2 };
 static Servo_t           s_arm;
-static volatile bool     s_safety_active = false;
+static osThreadId_t      s_motion_thread = NULL;   /* set once in App_Init */
+
+#define FLAG_SAFETY_TRIP  0x0001U              /* SafetyTask -> MotionTask */
 
 typedef struct {
     bool     stable;
@@ -73,7 +73,6 @@ static void MotionTask(void* arg) {
     uint32_t   last_blink = next_tick;
     uint8_t    step       = 0U;
     Debounce_t cycle_btn;
-    bool returning = false;
 
     Debounce_Init(&cycle_btn, false, next_tick);
 
@@ -87,29 +86,21 @@ static void MotionTask(void* arg) {
             GPIOExt_TogglePin(LED_ACTIVE_PORT, LED_ACTIVE_PIN);
         }
 
-        uint32_t flags = osThreadFlagsWait(safety_flag, osFlagsWaitAny, 0U);
-
-        if((flags & osFlagsError)==0U && (flags & safety_flag)){
-            returning = true;
-            step = 0U;
-            Profiler_SetTarget(&prof, ARM_SAFE_ANGLE);
-        }
-
-
         bool raw_cycle = (GPIOExt_ReadPin(BTN_CYCLE_PORT, BTN_CYCLE_PIN) != 0U);
-        bool pressed = Debounce_Update(&cycle_btn, raw_cycle, now);
-
-        if(pressed && !returning){
+        if (Debounce_Update(&cycle_btn, raw_cycle, now)) {
             step = (uint8_t)((step + 1U) % NUM_WAYPOINTS);
             Profiler_SetTarget(&prof, k_waypoints_deg[step]);
         }
 
-        float cmd_deg = Profiler_Update(&prof, dt);
-        Servo_SetAngle(&s_arm, cmd_deg);
-
-        if (returning && cmd_deg ==ARM_SAFE_ANGLE) {
-            returning = false;
+        /* Safety trip: retract through the profiler so its state stays truthful */
+        uint32_t flags = osThreadFlagsWait(FLAG_SAFETY_TRIP, osFlagsWaitAny, 0U);
+        if (((flags & osFlagsError) == 0U) && ((flags & FLAG_SAFETY_TRIP) != 0U)) {
+            step = 0U;
+            Profiler_SetTarget(&prof, ARM_SAFE_ANGLE);
         }
+
+        float cmd_deg = Profiler_Update(&prof, dt);
+        Servo_SetAngle(&s_arm, cmd_deg);   /* MotionTask is the sole servo owner */
 
         next_tick += MOTION_PERIOD_MS;
         (void)osDelayUntil(next_tick);
@@ -117,7 +108,7 @@ static void MotionTask(void* arg) {
 }
 
 static void SafetyTask(void* arg) {
-    osThreadId_t motion_id = (osThreadId_t)arg;
+    (void)arg;
 
     uint32_t   next_tick = osKernelGetTickCount();
     Debounce_t limit_btn;
@@ -131,16 +122,10 @@ static void SafetyTask(void* arg) {
         (void)Debounce_Update(&limit_btn, raw_limit, now);
 
         if (limit_btn.stable) {
-            if(!s_safety_active){
-                s_safety_active = true;
-                (void)osThreadFlagsSet(motion_id, safety_flag);
-
-            }
-
-        GPIOExt_SetPin(LED_SAFETY_PORT, LED_SAFETY_PIN);
+            GPIOExt_SetPin(LED_SAFETY_PORT, LED_SAFETY_PIN);
+            (void)osThreadFlagsSet(s_motion_thread, FLAG_SAFETY_TRIP);
         } else {
             GPIOExt_ClearPin(LED_SAFETY_PORT, LED_SAFETY_PIN);
-            s_safety_active = false;
         }
 
         next_tick += SAFETY_PERIOD_MS;
@@ -165,7 +150,6 @@ void App_Init(void) {
     GPIOExt_ClearPin(LED_ACTIVE_PORT, LED_ACTIVE_PIN);
     GPIOExt_ClearPin(LED_SAFETY_PORT, LED_SAFETY_PIN);
 
-    osThreadId_t motion_id = osThreadNew(MotionTask, NULL, &s_motion_attr);
-    (void)osThreadNew(SafetyTask, motion_id, &s_safety_attr);
-
+    s_motion_thread = osThreadNew(MotionTask, NULL, &s_motion_attr);
+    (void)osThreadNew(SafetyTask, NULL, &s_safety_attr);
 }

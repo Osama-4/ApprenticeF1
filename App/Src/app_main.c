@@ -4,6 +4,10 @@
 #include "servo.h"
 #include "stm32f1xx_hal.h"
 #include "cmsis_os2.h"
+#include "encoder.h"
+#include "ema.h"
+#include "telemetry.h"
+#include "uart_tx.h"
 
 #include <stdbool.h>
 #include <stdint.h>
@@ -68,6 +72,14 @@ static void MotionTask(void* arg) {
     Profiler_t prof;
     Profiler_Init(&prof, ARM_SAFE_ANGLE, ARM_MAX_RATE_DPS);
 
+    TIM_HandleTypeDef htim3 = { .Instance = TIM3 };
+    Encoder_t encoder;
+    EMA_t ema;
+
+    if(!Encoder_Init(&encoder, &htim3) || !EMA_Init(&ema, 0.2f)) {
+        return;
+    }
+
     uint32_t   next_tick  = osKernelGetTickCount();
     uint32_t   last_tick  = next_tick;
     uint32_t   last_blink = next_tick;
@@ -80,6 +92,26 @@ static void MotionTask(void* arg) {
         uint32_t now = osKernelGetTickCount();
         float    dt  = (float)(now - last_tick) / 1000.0f;
         last_tick    = now;
+
+        float angle_deg = 0.0f;
+        float raw_val = 0.0f;
+        float ema_val = 0.0f;
+        bool sample_ok = false;
+
+        if(dt >0.0f && Encoder_Update(&encoder, dt)) {
+            angle_deg = (float)encoder.total_counts * (360.0f / 4096.0f); //convert counts to degrees
+            raw_val = encoder.omega_deg_s;
+            sample_ok = EMA_Update(&ema, raw_val, &ema_val);
+        }
+        if (sample_ok){
+            const float values[]= {angle_deg, raw_val, ema_val};
+            uint8_t frame[TELEMETRY_FRAME_SIZE(3)];
+            size_t len = Telemetry_PackFrame(frame, sizeof(frame), now, values, 3U);
+            if(len > 0U) {
+                UART_SendBytes(NULL, frame, (uint16_t)len);
+            }
+        }
+
 
         if ((now - last_blink) >= BLINK_HALF_MS) {
             last_blink = now;

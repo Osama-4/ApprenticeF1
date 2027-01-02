@@ -11,6 +11,7 @@
 
 #include <stdbool.h>
 #include <stdint.h>
+#include <math.h>
 
 #define LED_ACTIVE_PORT  GPIOC
 #define LED_ACTIVE_PIN   GPIO_PIN_13   // led_0 (green)
@@ -31,6 +32,10 @@
 #define ARM_MAX_RATE_DPS  60.0f
 #define ARM_SAFE_ANGLE     0.0f
 
+#define OVERSPEED_LIMIT_DPS  100.0f
+#define OVERSPEED_CLEAR_DPS  80.0f
+#define SAFE_ANGLE_DEG      1.0f
+
 static const float k_waypoints_deg[] = { 0.0f, 45.0f, 80.0f, -80.0f };
 
 #define NUM_WAYPOINTS (sizeof(k_waypoints_deg) / sizeof(k_waypoints_deg[0]))
@@ -41,6 +46,7 @@ static Servo_t           s_arm;
 static osThreadId_t      s_motion_thread = NULL;   /* set once in App_Init */
 
 #define FLAG_SAFETY_TRIP  0x0001U              /* SafetyTask -> MotionTask */
+#define FLAG_OVERSPEED 0X0001U
 
 typedef struct {
     bool     stable;
@@ -67,7 +73,7 @@ static bool Debounce_Update(Debounce_t* db, bool raw, uint32_t now_ms) {
 }
 
 static void MotionTask(void* arg) {
-    (void)arg;
+    osEventFlagsId_t guard_flags = (osEventFlagsId_t)arg;
 
     Profiler_t prof;
     Profiler_Init(&prof, ARM_SAFE_ANGLE, ARM_MAX_RATE_DPS);
@@ -88,6 +94,7 @@ static void MotionTask(void* arg) {
 
     Debounce_Init(&cycle_btn, false, next_tick);
 
+    bool overspeed_active = false;
     for (;;) {
         uint32_t now = osKernelGetTickCount();
         float    dt  = (float)(now - last_tick) / 1000.0f;
@@ -111,7 +118,17 @@ static void MotionTask(void* arg) {
                 UART_SendBytes(NULL, frame, (uint16_t)len);
             }
         }
+        if (sample_ok && fabsf(ema_val) > OVERSPEED_LIMIT_DPS) {
+            overspeed_active = true;
+            (void)osEventFlagsSet(guard_flags, FLAG_OVERSPEED);
 
+            step = 0U;
+            Profiler_SetTarget(&prof, ARM_SAFE_ANGLE);
+        } else if (sample_ok && overspeed_active && prof.current == ARM_SAFE_ANGLE && fabsf(angle_deg) <= SAFE_ANGLE_DEG && fabsf(ema_val) < OVERSPEED_CLEAR_DPS) {
+            overspeed_active = false;
+            (void)osEventFlagsClear(guard_flags, FLAG_OVERSPEED);
+        }  //Condition for terminating overspeed protection
+    
 
         if ((now - last_blink) >= BLINK_HALF_MS) {
             last_blink = now;
@@ -119,13 +136,16 @@ static void MotionTask(void* arg) {
         }
 
         bool raw_cycle = (GPIOExt_ReadPin(BTN_CYCLE_PORT, BTN_CYCLE_PIN) != 0U);
-        if (Debounce_Update(&cycle_btn, raw_cycle, now)) {
+        bool pressed = Debounce_Update(&cycle_btn, raw_cycle, now);
+
+        if (pressed && !overspeed_active) {
             step = (uint8_t)((step + 1U) % NUM_WAYPOINTS);
             Profiler_SetTarget(&prof, k_waypoints_deg[step]);
         }
 
         /* Safety trip: retract through the profiler so its state stays truthful */
         uint32_t flags = osThreadFlagsWait(FLAG_SAFETY_TRIP, osFlagsWaitAny, 0U);
+
         if (((flags & osFlagsError) == 0U) && ((flags & FLAG_SAFETY_TRIP) != 0U)) {
             step = 0U;
             Profiler_SetTarget(&prof, ARM_SAFE_ANGLE);
@@ -140,7 +160,7 @@ static void MotionTask(void* arg) {
 }
 
 static void SafetyTask(void* arg) {
-    (void)arg;
+    osEventFlagsId_t guard_flags = (osEventFlagsId_t)arg;
 
     uint32_t   next_tick = osKernelGetTickCount();
     Debounce_t limit_btn;
@@ -152,12 +172,15 @@ static void SafetyTask(void* arg) {
         bool     raw_limit = (GPIOExt_ReadPin(BTN_LIMIT_PORT, BTN_LIMIT_PIN) != 0U);
 
         (void)Debounce_Update(&limit_btn, raw_limit, now);
+        uint32_t flags = osEventFlagsGet(guard_flags);
 
-        if (limit_btn.stable) {
+        if((flags & osFlagsError) !=0 || limit_btn.stable || (flags & FLAG_OVERSPEED) != 0U) {
             GPIOExt_SetPin(LED_SAFETY_PORT, LED_SAFETY_PIN);
-            (void)osThreadFlagsSet(s_motion_thread, FLAG_SAFETY_TRIP);
         } else {
             GPIOExt_ClearPin(LED_SAFETY_PORT, LED_SAFETY_PIN);
+        }
+        if(limit_btn.stable){
+            (void)osThreadFlagsSet(s_motion_thread, FLAG_SAFETY_TRIP);
         }
 
         next_tick += SAFETY_PERIOD_MS;
@@ -182,6 +205,13 @@ void App_Init(void) {
     GPIOExt_ClearPin(LED_ACTIVE_PORT, LED_ACTIVE_PIN);
     GPIOExt_ClearPin(LED_SAFETY_PORT, LED_SAFETY_PIN);
 
-    s_motion_thread = osThreadNew(MotionTask, NULL, &s_motion_attr);
-    (void)osThreadNew(SafetyTask, NULL, &s_safety_attr);
+    osEventFlagsId_t guard_flags = osEventFlagsNew(NULL);
+
+    if (guard_flagaqs == NULL) {
+        GPIOExt_SetPin(LED_SAFETY_PORT, LED_SAFETY_PIN);
+        return;
+    }
+
+    s_motion_thread = osThreadNew(MotionTask, guard_flags, &s_motion_attr);
+    (void)osThreadNew(SafetyTask, guard_flags, &s_safety_attr);
 }

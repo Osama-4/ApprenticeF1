@@ -48,6 +48,10 @@ static osThreadId_t      s_motion_thread = NULL;   /* set once in App_Init */
 #define FLAG_SAFETY_TRIP  0x0001U              /* SafetyTask -> MotionTask */
 #define FLAG_OVERSPEED 0X0001U
 
+#define FLAG_ENCODER_STALE 0x0002U
+#define ENCODER_STALE_TIMEOUT_S 0.3f
+#define ENCODER_MOVE_TOL_DEG 0.2f
+
 typedef struct {
     bool     stable;
     bool     last_raw;
@@ -95,6 +99,12 @@ static void MotionTask(void* arg) {
     Debounce_Init(&cycle_btn, false, next_tick);
 
     bool overspeed_active = false;
+    bool encoder_stale = false;
+    int64_t monitor_start_counts = 0;
+    float monitor_elapsed_s = 0.0f;
+    bool monitor_active = false;
+    float invalid_elapsed_s = 0.0f;
+
     for (;;) {
         uint32_t now = osKernelGetTickCount();
         float    dt  = (float)(now - last_tick) / 1000.0f;
@@ -118,6 +128,45 @@ static void MotionTask(void* arg) {
                 UART_SendBytes(NULL, frame, (uint16_t)len);
             }
         }
+
+        //Repeated Encoder_Update failure
+        if(sample_ok){
+            invalid_elapsed_s = 0.0f;
+        } else if(dt>0.0f){
+            invalid_elapsed_s += dt;
+            if(invalid_elapsed_s >= ENCODER_STALE_TIMEOUT_S){
+                encoder_stale = true;
+                (void)osEventFlagsSet(guard_flags, FLAG_ENCODER_STALE);
+                step = 0U;
+                Profiler_SetTarget(&prof, ARM_SAFE_ANGLE);
+            }
+
+        }
+
+        //stale/frozen-encoder detection
+        bool motion_requested = fabsf(prof.target - prof.current) > ENCODER_MOVE_TOL_DEG;
+
+        if(!encoder_stale && sample_ok && motion_requested){
+            if(!monitor_active || encoder.total_counts != monitor_start_counts){
+                monitor_start_counts = encoder.total_counts;
+                monitor_elapsed_s = 0.0f;
+                monitor_active = true;
+            } else {
+                monitor_elapsed_s += dt;
+            }
+                if(monitor_elapsed_s >= ENCODER_STALE_TIMEOUT_S){
+                    encoder_stale = true;
+                    (void)osEventFlagsSet(guard_flags, FLAG_ENCODER_STALE);
+                    step = 0U;
+                    Profiler_SetTarget(&prof, ARM_SAFE_ANGLE);
+                }
+            }else{
+                monitor_active = false;
+                monitor_elapsed_s = 0.0f;
+                }
+                
+        
+
         if (sample_ok && fabsf(ema_val) > OVERSPEED_LIMIT_DPS) {
             overspeed_active = true;
             (void)osEventFlagsSet(guard_flags, FLAG_OVERSPEED);
@@ -138,7 +187,7 @@ static void MotionTask(void* arg) {
         bool raw_cycle = (GPIOExt_ReadPin(BTN_CYCLE_PORT, BTN_CYCLE_PIN) != 0U);
         bool pressed = Debounce_Update(&cycle_btn, raw_cycle, now);
 
-        if (pressed && !overspeed_active) {
+        if (pressed && !overspeed_active && !encoder_stale) {
             step = (uint8_t)((step + 1U) % NUM_WAYPOINTS);
             Profiler_SetTarget(&prof, k_waypoints_deg[step]);
         }
@@ -173,8 +222,7 @@ static void SafetyTask(void* arg) {
 
         (void)Debounce_Update(&limit_btn, raw_limit, now);
         uint32_t flags = osEventFlagsGet(guard_flags);
-
-        if((flags & osFlagsError) !=0 || limit_btn.stable || (flags & FLAG_OVERSPEED) != 0U) {
+        if((flags & osFlagsError) !=0 || limit_btn.stable || (flags & FLAG_OVERSPEED) != 0U || (flags & FLAG_ENCODER_STALE) != 0U){
             GPIOExt_SetPin(LED_SAFETY_PORT, LED_SAFETY_PIN);
         } else {
             GPIOExt_ClearPin(LED_SAFETY_PORT, LED_SAFETY_PIN);

@@ -207,7 +207,7 @@ void App_Init(void) {
 
     osEventFlagsId_t guard_flags = osEventFlagsNew(NULL);
 
-    if (guard_flagaqs == NULL) {
+    if (guard_flags == NULL) {
         GPIOExt_SetPin(LED_SAFETY_PORT, LED_SAFETY_PIN);
         return;
     }
